@@ -27,22 +27,22 @@
 //! most `q` positions are uniform, and the symbol at any `x` outside `S` stays uniform given
 //! them. Repeated or lifted queries open fewer distinct positions, never more.
 //!
-//! The coordinate beyond `q` hides the leaves that are not opened. The Merkle tree hashes its
-//! leaves without salts, and the authentication path of an opened leaf carries the digest of its
-//! unopened neighbour. The first fold-round oracle opens the batch-folded codeword on the whole
-//! coset around each query, neighbour included, which reveals `B_r[x]` for the folded word
-//! `B_r = (1 - γ)·Enc(M_r) + γ·Enc(ω_r)`. With a pad of `q` coordinates, `q` distinct openings
-//! fix the pad once the rest of `M_r` is known, so anyone who knows the witness could compute the
-//! neighbour's column `(Enc(M_r)[x], Enc(ω_r)[x])` and match its digest.
+//! In the single-round regression test the non-pad contents are fixed and the first fold-round
+//! opening exposes a neighbour's blended symbol. With only `q` pad coefficients, `q` distinct
+//! data evaluations determine the entire pad. For several input rounds the first fold-round
+//! oracle instead contains a weighted sum of their blended symbols at the projected positions.
 //!
-//! With `q + 1`, take `γ ≠ 0`. The mask `ω_r` is uniform, so `B_r` is independent of `M_r`, and
-//! conditioning on all of it costs nothing, even where a coset mixes several rounds. Given `B_r`,
-//! the symbol of `ω_r` at each position follows from that of `M_r`. So given `B_r` and the opened
-//! columns at `S`, the column at each unopened `x` is uniform over the `|F|` points `(a, b)` with
-//! `(1 - γ)·a + γ·b = B_r[x]`. This is Lemma B.1 of [Zo0k] for two rows. The leaf hash omits the
-//! position, which Lemma B.2 there hashes, but nothing is lost: these lines are disjoint for
-//! distinct `B_r[x]`, so one hash query matches at most one unopened leaf, except with
-//! probability about `m²/|F|` for `m` unopened leaves.
+//! The extra coordinate gives a hiding argument in either case. With independent uniform pads
+//! and masks and a nonzero mask challenge, condition on *every* native blended word
+//! `B_r = (1 - γ)·Enc(M_r) + γ·Enc(ω_r)`. Each mask makes its blend independent of the data.
+//! After at most `q` distinct native openings the data symbol at another position `x` remains
+//! uniform. Its mask symbol is fixed by that data symbol and `B_r[x]`, leaving `|F|` equally
+//! likely pairs before the unopened digest is observed. Public rounds can be held fixed.
+//!
+//! The Merkle step must also account for the leaf hash omitting the position. Pairs for
+//! distinct blended values lie on disjoint lines. Repeated blended values can put several
+//! leaves on one line, and repeated hash inputs must receive consistent digests. These are
+//! additional events to bound when adapting the position-tagged simulation in [Zo0k], Lemma B.2.
 //!
 //! The opening runs on the committed table and does not see the reversal, except where the
 //! verifier evaluates a transparent: for a zero-knowledge round it does so at
