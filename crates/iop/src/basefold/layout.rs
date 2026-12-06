@@ -27,10 +27,12 @@
 //! most `q` positions are uniform, and the symbol at any `x` outside `S` stays uniform given
 //! them. Repeated or lifted queries open fewer distinct positions, never more.
 //!
-//! In the single-round regression test the non-pad contents are fixed and the first fold-round
-//! opening exposes a neighbour's blended symbol. With only `q` pad coefficients, `q` distinct
-//! data evaluations determine the entire pad. For several input rounds the first fold-round
-//! oracle instead contains a weighted sum of their blended symbols at the projected positions.
+//! The input tree hashes columns without salts, and an authentication path can reveal the
+//! digest of an unopened sibling. In the single-round regression test, the non-pad entries
+//! are fixed and the first fold-round opening exposes that sibling's blended symbol. With
+//! only `q` pad coefficients, `q` distinct data evaluations determine the entire pad.
+//! With several masked input rounds, the first fold-round oracle gives a weighted sum of
+//! their blended symbols at the projected positions.
 //!
 //! The extra coordinate gives a hiding argument in either case. With independent uniform pads
 //! and masks and a nonzero mask challenge, condition on *every* native blended word
