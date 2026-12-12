@@ -1,13 +1,18 @@
 // Copyright 2024-2025 Irreducible Inc.
 // Copyright 2026 The Binius Developers
 
-//! SHA-256 leaf hash and two-to-one compression for Merkle tree constructions.
+//! SHA-256 leaf hashes and two-to-one compression for Merkle tree constructions.
 //!
 //! One block compression per node, straight through the reference implementation.
 //! The batched kernels a prover wants live in the prover-side crate, not here.
 
+use std::{fmt, marker::PhantomData, mem, sync::LazyLock};
+
 use bytemuck::{bytes_of_mut, must_cast};
-use digest::Digest;
+use digest::{
+	Digest, FixedOutput, FixedOutputReset, HashMarker, OutputSizeUser, Reset, Update,
+	block_api::BlockSizeUser,
+};
 use sha2::{Sha256, block_api::compress256, digest::Output};
 
 use crate::{compress::CompressionFunction, suite::HashSuite};
@@ -72,6 +77,155 @@ impl HashSuite for Sha256HashSuite {
 	type Compression = Sha256Compression;
 }
 
+/// SHA-256 initial hash values, per FIPS 180-4 section 5.3.3.
+const IV: [u32; 8] = [
+	0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+/// Pads an ASCII label with `0xFF` bytes to one full SHA-256 block.
+const fn tag_block(label: &[u8]) -> [u8; BLOCK_LEN] {
+	assert!(label.len() < BLOCK_LEN, "the label must leave room for padding");
+	let mut block = [0xFF; BLOCK_LEN];
+	let mut i = 0;
+	while i < label.len() {
+		block[i] = label[i];
+		i += 1;
+	}
+	block
+}
+
+/// The block every [`LeafSha256`] input starts with.
+pub const LEAF_TAG: [u8; BLOCK_LEN] = tag_block(b"binius64/sha256/v1/merkle-leaf");
+
+/// The block every [`TranscriptSha256`] input starts with.
+pub const TRANSCRIPT_TAG: [u8; BLOCK_LEN] = tag_block(b"binius64/sha256/v1/fiat-shamir");
+
+/// SHA-256 state after compressing [`LEAF_TAG`] from the standard initial state.
+static LEAF_TAG_STATE: LazyLock<[u32; 8]> = LazyLock::new(|| {
+	let mut state = IV;
+	compress256(&mut state, std::slice::from_ref(&LEAF_TAG));
+	state
+});
+
+/// The state a batched implementation starts each leaf from, with [`LEAF_TAG`] already absorbed.
+///
+/// Such an implementation must also count the tag block in the padded message length.
+pub fn leaf_tag_state() -> &'static [u32; 8] {
+	&LEAF_TAG_STATE
+}
+
+/// The block that every input of a [`TaggedSha256`] starts with.
+pub trait Sha256Tag: 'static {
+	/// An ASCII label padded with `0xFF` to one block.
+	const TAG: [u8; BLOCK_LEN];
+
+	/// A SHA-256 hasher that has already absorbed [`Self::TAG`].
+	fn hasher() -> &'static Sha256;
+}
+
+/// The tag of Merkle leaf hashes, [`LEAF_TAG`].
+#[derive(Debug)]
+pub enum MerkleLeaf {}
+
+impl Sha256Tag for MerkleLeaf {
+	const TAG: [u8; BLOCK_LEN] = LEAF_TAG;
+
+	fn hasher() -> &'static Sha256 {
+		static HASHER: LazyLock<Sha256> = LazyLock::new(|| Sha256::new_with_prefix(LEAF_TAG));
+		&HASHER
+	}
+}
+
+/// The tag of Fiat–Shamir transcript hashes, [`TRANSCRIPT_TAG`].
+#[derive(Debug)]
+pub enum Transcript {}
+
+impl Sha256Tag for Transcript {
+	const TAG: [u8; BLOCK_LEN] = TRANSCRIPT_TAG;
+
+	fn hasher() -> &'static Sha256 {
+		static HASHER: LazyLock<Sha256> = LazyLock::new(|| Sha256::new_with_prefix(TRANSCRIPT_TAG));
+		&HASHER
+	}
+}
+
+/// SHA-256 with the block `T::TAG` prepended to the input.
+///
+/// The digest of `x` is `SHA-256(T::TAG || x)`, so any SHA-256 implementation reproduces it.
+/// The hasher starts from a precomputed state after the tag, which costs no compression per
+/// input, and a reset returns it to that state.
+pub struct TaggedSha256<T: Sha256Tag>(Sha256, PhantomData<fn() -> T>);
+
+/// The leaf hash of [`TaggedSha256HashSuite`].
+pub type LeafSha256 = TaggedSha256<MerkleLeaf>;
+
+/// The hash of a Fiat–Shamir challenger whose inputs all start with [`TRANSCRIPT_TAG`].
+pub type TranscriptSha256 = TaggedSha256<Transcript>;
+
+impl<T: Sha256Tag> Default for TaggedSha256<T> {
+	fn default() -> Self {
+		Self(T::hasher().clone(), PhantomData)
+	}
+}
+
+impl<T: Sha256Tag> Clone for TaggedSha256<T> {
+	fn clone(&self) -> Self {
+		Self(self.0.clone(), PhantomData)
+	}
+}
+
+impl<T: Sha256Tag> fmt::Debug for TaggedSha256<T> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("TaggedSha256 { .. }")
+	}
+}
+
+impl<T: Sha256Tag> HashMarker for TaggedSha256<T> {}
+
+impl<T: Sha256Tag> Update for TaggedSha256<T> {
+	fn update(&mut self, data: &[u8]) {
+		Update::update(&mut self.0, data);
+	}
+}
+
+impl<T: Sha256Tag> OutputSizeUser for TaggedSha256<T> {
+	type OutputSize = <Sha256 as OutputSizeUser>::OutputSize;
+}
+
+impl<T: Sha256Tag> BlockSizeUser for TaggedSha256<T> {
+	type BlockSize = <Sha256 as BlockSizeUser>::BlockSize;
+}
+
+impl<T: Sha256Tag> FixedOutput for TaggedSha256<T> {
+	fn finalize_into(self, out: &mut Output<Self>) {
+		FixedOutput::finalize_into(self.0, out);
+	}
+}
+
+impl<T: Sha256Tag> Reset for TaggedSha256<T> {
+	fn reset(&mut self) {
+		*self = Self::default();
+	}
+}
+
+impl<T: Sha256Tag> FixedOutputReset for TaggedSha256<T> {
+	fn finalize_into_reset(&mut self, out: &mut Output<Self>) {
+		FixedOutput::finalize_into(mem::take(self).0, out);
+	}
+}
+
+/// Tagged SHA-256 leaves and the SHA-256 compression function for inner nodes.
+///
+/// Every leaf input starts with [`LEAF_TAG`], so no leaf input equals a SHA-256 input that does
+/// not start with that block, such as the 32-byte digest that challenge expansion rehashes.
+#[derive(Debug, Clone, Default)]
+pub struct TaggedSha256HashSuite;
+
+impl HashSuite for TaggedSha256HashSuite {
+	type LeafHash = LeafSha256;
+	type Compression = Sha256Compression;
+}
+
 #[cfg(test)]
 mod tests {
 	use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -117,5 +271,51 @@ mod tests {
 
 			assert_eq!(got.as_slice(), must_cast::<[u32; 8], [u8; DIGEST_LEN]>(want));
 		}
+	}
+
+	fn check_tagged_hash_is_sha256_of_tag_and_input<T: Sha256Tag>(seed: u64) {
+		let mut rng = StdRng::seed_from_u64(seed);
+
+		// Invariant: the tagged digest equals plain SHA-256 over the tag block and the input,
+		// for inputs that pad into one or two final blocks and across reuse after a reset.
+		let mut hasher = TaggedSha256::<T>::default();
+		for len in [0usize, 1, 32, 55, 56, 64, 100, 128, 300] {
+			let mut input = vec![0u8; len];
+			rng.fill_bytes(&mut input);
+
+			let mut prefixed = T::TAG.to_vec();
+			prefixed.extend_from_slice(&input);
+			let want = <Sha256 as Digest>::digest(&prefixed);
+
+			assert_eq!(<TaggedSha256<T> as Digest>::digest(&input), want, "one-shot, {len} bytes");
+			Digest::update(&mut hasher, &input);
+			assert_eq!(Digest::finalize_reset(&mut hasher), want, "after reset, {len} bytes");
+		}
+	}
+
+	#[test]
+	fn test_tagged_leaf_hash_is_sha256_of_tag_and_leaf() {
+		check_tagged_hash_is_sha256_of_tag_and_input::<MerkleLeaf>(1);
+	}
+
+	#[test]
+	fn test_tagged_transcript_hash_is_sha256_of_tag_and_input() {
+		check_tagged_hash_is_sha256_of_tag_and_input::<Transcript>(2);
+	}
+
+	#[test]
+	fn test_leaf_tag_state_is_one_block_from_the_iv() {
+		let mut want = IV;
+		compress256(&mut want, std::slice::from_ref(&LEAF_TAG));
+		assert_eq!(*leaf_tag_state(), want);
+		assert_eq!(&LEAF_TAG[..30], b"binius64/sha256/v1/merkle-leaf");
+		assert!(LEAF_TAG[30..].iter().all(|&b| b == 0xFF));
+	}
+
+	#[test]
+	fn test_tags_are_padded_labels() {
+		assert_eq!(&TRANSCRIPT_TAG[..30], b"binius64/sha256/v1/fiat-shamir");
+		assert!(TRANSCRIPT_TAG[30..].iter().all(|&b| b == 0xFF));
+		assert_ne!(LEAF_TAG, TRANSCRIPT_TAG);
 	}
 }

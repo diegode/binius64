@@ -24,7 +24,9 @@
 
 use std::mem::MaybeUninit;
 
-use binius_hash::{Sha256Compression, Sha256HashSuite};
+use binius_hash::{
+	LeafSha256, Sha256Compression, Sha256HashSuite, TaggedSha256HashSuite, leaf_tag_state,
+};
 use binius_utils::{
 	FixedSizeSerializeBytes, SerializeBytes,
 	rayon::{
@@ -136,6 +138,12 @@ impl ParallelHashSuite for Sha256HashSuite {
 	type ParCompression = ParallelSha256Compression;
 }
 
+/// Batched tagged SHA-256 leaves, with the same inner-node compression as [`Sha256HashSuite`].
+impl ParallelHashSuite for TaggedSha256HashSuite {
+	type ParLeafHash = ParallelTaggedSha256Digest;
+	type ParCompression = ParallelSha256Compression;
+}
+
 /// Folds a batch of node pairs with a single block compression.
 ///
 /// A pair is `left || right`, two 32-byte digests, so the message is exactly one block.
@@ -203,6 +211,9 @@ impl ParallelPseudoCompression<Output<Sha256>, 2> for ParallelSha256Compression 
 
 /// Hashes leaves that fit, together with their padding, in a single 64-byte block.
 ///
+/// Every lane starts from `initial_state`, the state after `prefix_len` bytes that all leaves
+/// share, and the padding counts those bytes in the message length.
+///
 /// Every leaf is the same length, so the padding suffix is shared and built once.
 /// Each leaf then overwrites only the message prefix.
 ///
@@ -213,6 +224,8 @@ impl ParallelPseudoCompression<Output<Sha256>, 2> for ParallelSha256Compression 
 ///
 /// Panics if a leaf does not serialize to its expected length.
 fn digest_single_block_leaves<const N: usize, I>(
+	initial_state: &[u32; 8],
+	prefix_len: usize,
 	leaf_len: usize,
 	source: impl IndexedParallelIterator<Item = I>,
 	out: &mut [MaybeUninit<Output<Sha256>>],
@@ -224,7 +237,8 @@ fn digest_single_block_leaves<const N: usize, I>(
 	// The `0x80` terminator right after the message, zeros, then the 64-bit big-endian bit length.
 	let mut template = [0u8; BLOCK_LEN];
 	template[leaf_len] = 0x80;
-	template[BLOCK_LEN - 8..].copy_from_slice(&((leaf_len as u64) * 8).to_be_bytes());
+	template[BLOCK_LEN - 8..]
+		.copy_from_slice(&(((prefix_len + leaf_len) as u64) * 8).to_be_bytes());
 
 	source
 		.chunks(N)
@@ -244,7 +258,7 @@ fn digest_single_block_leaves<const N: usize, I>(
 
 			// A trailing batch leaves the high lanes holding an earlier leaf, whose digest is
 			// computed and then dropped, since `out_batch` is shorter than the batch.
-			let mut states = [IV; N];
+			let mut states = [*initial_state; N];
 			portable::compress256_multi(&mut states, blocks);
 			for (slot, state) in out_batch.iter_mut().zip(states) {
 				slot.write(be_digest(&state));
@@ -254,12 +268,17 @@ fn digest_single_block_leaves<const N: usize, I>(
 
 /// Hashes leaves too long for a single block, a batch at a time.
 ///
+/// Every lane starts from `initial_state` after a shared `prefix_len`-byte prefix, as in
+/// [`digest_single_block_leaves`].
+///
 /// Every leaf is the same length, which is what lets one batch share a block count.
 ///
 /// # Panics
 ///
 /// Panics if a leaf does not serialize to its expected length.
 fn digest_multi_block_leaves<const N: usize, I>(
+	initial_state: &[u32; 8],
+	prefix_len: usize,
 	leaf_len: usize,
 	source: impl IndexedParallelIterator<Item = I>,
 	out: &mut [MaybeUninit<Output<Sha256>>],
@@ -297,7 +316,8 @@ fn digest_multi_block_leaves<const N: usize, I>(
 				}
 
 				let inputs: [&[u8]; N] = std::array::from_fn(|i| bufs[i].as_ref());
-				for (slot, digest) in out_batch.iter_mut().zip(portable::sha256_multi(inputs)) {
+				let digests = portable::sha256_multi_from(initial_state, prefix_len, inputs);
+				for (slot, digest) in out_batch.iter_mut().zip(digests) {
 					slot.write(digest.into());
 				}
 			},
@@ -343,9 +363,48 @@ impl ParallelDigest for ParallelSha256Digest {
 		let leaf_len = n_items_per_input * <I::Item as FixedSizeSerializeBytes>::BYTE_SIZE;
 
 		if leaf_len <= SINGLE_BLOCK_MAX_LEN {
-			digest_single_block_leaves::<LANES, I>(leaf_len, source, out);
+			digest_single_block_leaves::<LANES, I>(&IV, 0, leaf_len, source, out);
 		} else {
-			digest_multi_block_leaves::<LANES, I>(leaf_len, source, out);
+			digest_multi_block_leaves::<LANES, I>(&IV, 0, leaf_len, source, out);
+		}
+	}
+}
+
+/// Batches fixed-length [`LeafSha256`] leaves through the multi-lane kernel.
+///
+/// Each lane starts from the state after the tag block, so a leaf costs as many compressions
+/// as an untagged leaf of the same length. The routes are those of [`ParallelSha256Digest`].
+#[derive(Debug, Clone, Default)]
+pub struct ParallelTaggedSha256Digest;
+
+impl ParallelDigest for ParallelTaggedSha256Digest {
+	type Digest = LeafSha256;
+
+	fn new() -> Self {
+		Self
+	}
+
+	fn digest<I: IntoIterator<Item: SerializeBytes>>(
+		&self,
+		source: impl IndexedParallelIterator<Item = I>,
+		out: &mut [MaybeUninit<Output<LeafSha256>>],
+	) {
+		ParallelDigestAdapter::<LeafSha256>::new().digest(source, out);
+	}
+
+	fn digest_with_const_len<I: IntoIterator<Item: FixedSizeSerializeBytes>>(
+		&self,
+		n_items_per_input: usize,
+		source: impl IndexedParallelIterator<Item = I>,
+		out: &mut [MaybeUninit<Output<LeafSha256>>],
+	) {
+		let leaf_len = n_items_per_input * <I::Item as FixedSizeSerializeBytes>::BYTE_SIZE;
+		let state = leaf_tag_state();
+
+		if leaf_len <= SINGLE_BLOCK_MAX_LEN {
+			digest_single_block_leaves::<LANES, I>(state, BLOCK_LEN, leaf_len, source, out);
+		} else {
+			digest_multi_block_leaves::<LANES, I>(state, BLOCK_LEN, leaf_len, source, out);
 		}
 	}
 }
@@ -422,6 +481,72 @@ mod tests {
 					unsafe { (got_i.assume_init_ref(), want_i.assume_init_ref()) };
 				assert_eq!(got_i, want_i, "mismatch at node {i} of {n_nodes}");
 			}
+		}
+	}
+
+	/// Hashes a run of fixed-length tagged leaves and pins each to SHA-256 of the tag and leaf.
+	fn check_tagged_const_len_leaves(rng: &mut StdRng, n_items: usize, n_leaves: usize) {
+		let leaves: Vec<Vec<u128>> = (0..n_leaves)
+			.map(|_| (0..n_items).map(|_| rng.random()).collect())
+			.collect();
+
+		let mut got = repeat_with(MaybeUninit::<Output<LeafSha256>>::uninit)
+			.take(n_leaves)
+			.collect::<Vec<_>>();
+		ParallelTaggedSha256Digest::new().digest_with_const_len(
+			n_items,
+			leaves.par_iter().map(|leaf| leaf.iter().copied()),
+			&mut got,
+		);
+
+		for (i, (slot, leaf)) in got.into_iter().zip(&leaves).enumerate() {
+			let mut bytes = binius_hash::LEAF_TAG.to_vec();
+			for &item in leaf {
+				bytes.extend_from_slice(&item.to_le_bytes());
+			}
+			// SAFETY: the digest call above initializes every output slot.
+			let got_i = unsafe { slot.assume_init() };
+			assert_eq!(
+				got_i,
+				<Sha256 as Digest>::digest(&bytes),
+				"tagged leaf {i} of {n_leaves}, {n_items} items"
+			);
+		}
+	}
+
+	#[test]
+	fn test_tagged_const_len_leaves_match_serial() {
+		let mut rng = StdRng::seed_from_u64(2);
+
+		// The same leaf lengths and counts as the untagged test, so both routes are covered.
+		for n_items in [1, 2, 3, 4, 8] {
+			for n_leaves in [1, 4, 7, 8, 9, 16, 17, 48, 50] {
+				check_tagged_const_len_leaves(&mut rng, n_items, n_leaves);
+			}
+		}
+	}
+
+	#[test]
+	fn test_tagged_variable_len_leaves_match_serial() {
+		let mut rng = StdRng::seed_from_u64(3);
+		let n_leaves = 50;
+		let leaves: Vec<Vec<u128>> = (0..n_leaves)
+			.map(|_| (0..4).map(|_| rng.random()).collect())
+			.collect();
+
+		let mut got = repeat_with(MaybeUninit::<Output<LeafSha256>>::uninit)
+			.take(n_leaves)
+			.collect::<Vec<_>>();
+		ParallelTaggedSha256Digest::new()
+			.digest(leaves.par_iter().map(|leaf| leaf.iter().copied()), &mut got);
+
+		for (slot, leaf) in got.into_iter().zip(&leaves) {
+			let mut bytes = binius_hash::LEAF_TAG.to_vec();
+			for &item in leaf {
+				bytes.extend_from_slice(&item.to_le_bytes());
+			}
+			// SAFETY: the digest call above initializes every output slot.
+			assert_eq!(unsafe { slot.assume_init() }, <Sha256 as Digest>::digest(&bytes));
 		}
 	}
 

@@ -23,7 +23,11 @@ pub mod suite;
 pub use blake3::{Blake3Compression, Blake3HashSuite};
 pub use compress::CompressionFunction;
 pub use serialization::*;
-pub use sha256::{Sha256Compression, Sha256HashSuite};
+pub use sha256::{
+	LEAF_TAG, LeafSha256, MerkleLeaf, Sha256Compression, Sha256HashSuite, Sha256Tag,
+	TRANSCRIPT_TAG, TaggedSha256, TaggedSha256HashSuite, Transcript, TranscriptSha256,
+	leaf_tag_state,
+};
 pub use suite::HashSuite;
 
 /// The standard digest is SHA-256.

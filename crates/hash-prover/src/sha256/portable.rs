@@ -272,10 +272,28 @@ pub fn compress256_multi_portable<const N: usize>(
 ///
 /// Panics if the inputs are not all the same length.
 pub fn sha256_multi<const N: usize>(inputs: [&[u8]; N]) -> [[u8; DIGEST_LEN]; N] {
+	sha256_multi_from(&IV, 0, inputs)
+}
+
+/// Finishes a batch of SHA-256 hashes whose first `prefix_len` bytes are already absorbed.
+///
+/// Every lane starts from `initial_state`, the state after those bytes, and the padding counts
+/// them in the message length. With the standard IV and no prefix this is plain SHA-256.
+///
+/// # Panics
+///
+/// Panics if the inputs are not all the same length, or if `prefix_len` is not a whole number
+/// of blocks.
+pub fn sha256_multi_from<const N: usize>(
+	initial_state: &[u32; 8],
+	prefix_len: usize,
+	inputs: [&[u8]; N],
+) -> [[u8; DIGEST_LEN]; N] {
 	let len = inputs[0].len();
 	assert!(inputs.iter().all(|input| input.len() == len), "the inputs must have equal length");
+	assert!(prefix_len.is_multiple_of(BLOCK_LEN), "the prefix must be whole blocks");
 
-	let mut states = [IV; N];
+	let mut states = [*initial_state; N];
 	let mut blocks = [[0u8; BLOCK_LEN]; N];
 
 	// Absorb every full 64-byte block of the message.
@@ -296,7 +314,7 @@ pub fn sha256_multi<const N: usize>(inputs: [&[u8]; N]) -> [[u8; DIGEST_LEN]; N]
 		tail[..rem].copy_from_slice(&input[len - rem..]);
 		tail[rem] = 0x80;
 		tail[n_tail * BLOCK_LEN - 8..n_tail * BLOCK_LEN]
-			.copy_from_slice(&((len as u64) * 8).to_be_bytes());
+			.copy_from_slice(&(((prefix_len + len) as u64) * 8).to_be_bytes());
 	}
 	for b in 0..n_tail {
 		for (block, tail) in blocks.iter_mut().zip(&tails) {
